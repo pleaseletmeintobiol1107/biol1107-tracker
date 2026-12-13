@@ -1,0 +1,54 @@
+name: Check BIOL 1107 seats
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # about every 5 minutes (GitHub may delay runs a bit)
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test mode: send a test push and print diagnostics"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # lets the job save state.json so you don't get repeat alerts
+
+concurrency:
+  group: seat-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run seat checker
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          TERM_CODE: "1272"        # Spring 2027. Fall 2026 = 1268, Fall 2027 = 1278
+          SUBJECT: "BIOL"
+          COURSE_NUMBER: "1107"
+        run: |
+          if [ "${{ inputs.test }}" = "true" ]; then
+            python check_seats.py --test
+          else
+            python check_seats.py
+          fi
+
+      - name: Save state
+        if: ${{ inputs.test != true }}
+        run: |
+          git config user.name "seat-tracker"
+          git config user.email "seat-tracker@users.noreply.github.com"
+          git add state.json || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update seat state"
+            git pull --rebase --autostash || true
+            git push
+          fi
