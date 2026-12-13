@@ -43,26 +43,51 @@ FAIL_REMIND_EVERY = 144
 
 
 # ----------------------------- helpers ------------------------------------
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
+def browser_headers(extra=None):
+    h = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/json",
+        "Origin": "https://classes.uconn.edu",
+        "Referer": "https://classes.uconn.edu/",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    h.update(extra or {})
+    return h
+
+
+def raw_request(url, body=None, headers=None, timeout=30):
+    """Returns (status, content_type, text). Never raises on HTTP errors."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url, data=data, headers=headers or browser_headers(), method="POST" if data is not None else "GET"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type", "") if e.headers else "", e.read().decode("utf-8", "replace")
+
+
 def post_json(route, body, retries=3):
-    data = json.dumps(body).encode("utf-8")
     last_err = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(
-                API + route,
-                data=data,
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            status, ctype, text = raw_request(API + route, body)
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                snippet = re.sub(r"\s+", " ", text)[:200]
+                last_err = f"HTTP {status}, content-type '{ctype}', body starts: {snippet!r}"
+        except (urllib.error.URLError, TimeoutError) as e:
             last_err = e
-            time.sleep(2 * (attempt + 1))
+        time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"Request to {route} failed: {last_err}")
 
 
@@ -220,6 +245,50 @@ def save_state(state):
 
 
 # ----------------------------- modes --------------------------------------
+def probe():
+    """Diagnostics: try several ways of talking to the site and print what comes back."""
+    def show(label, status, ctype, text):
+        snippet = re.sub(r"\s+", " ", text)[:300]
+        print(f"[probe] {label}\n        HTTP {status} | {ctype} | {len(text)} bytes\n        {snippet!r}\n")
+
+    home = "https://classes.uconn.edu/"
+    try:
+        status, ctype, text = raw_request(home, headers={"User-Agent": BROWSER_UA, "Accept": "text/html"})
+        show("GET home page", status, ctype, text)
+        scripts = re.findall(r'<script[^>]+src="([^"]+)"', text)
+        print(f"[probe] script tags on home page: {scripts}\n")
+        for src in scripts[:8]:
+            url = src if src.startswith("http") else home.rstrip("/") + "/" + src.lstrip("/")
+            if "classes.uconn.edu" not in url and not src.startswith("/"):
+                continue
+            try:
+                st, ct, js = raw_request(url, headers={"User-Agent": BROWSER_UA})
+                hits = sorted(set(re.findall(r"[\"'`](/?api/\?[^\"'`]{0,120})", js)))
+                hits += sorted(set(re.findall(r"route=\w+", js)))
+                print(f"[probe] {url}: HTTP {st}, {len(js)} bytes, api-looking strings: {hits[:15]}")
+            except Exception as e:
+                print(f"[probe] could not read {url}: {e}")
+        print()
+    except Exception as e:
+        print(f"[probe] GET home failed: {e}\n")
+
+    body = {"other": {"srcdb": TERM_CODE}, "criteria": [{"field": "keyword", "value": COURSE_CODE}]}
+    variants = [
+        ("POST search (as the script sends it)", API + "search", body),
+        ("POST search with keyword in URL", API + "search&keyword=BIOL%201107&srcdb=" + TERM_CODE, body),
+        ("POST search by subject", API + "search",
+         {"other": {"srcdb": TERM_CODE}, "criteria": [{"field": "subject", "value": SUBJECT}]}),
+        ("POST search, other term (Fall 2026)", API + "search",
+         {"other": {"srcdb": "1268"}, "criteria": [{"field": "keyword", "value": COURSE_CODE}]}),
+    ]
+    for label, url, b in variants:
+        try:
+            st, ct, text = raw_request(url, b)
+            show(label, st, ct, text)
+        except Exception as e:
+            print(f"[probe] {label} failed: {e}\n")
+
+
 def run_test():
     ok = notify(
         "BIOL 1107 tracker test",
@@ -230,7 +299,13 @@ def run_test():
     print(f"\nTerm code: {TERM_CODE}   Course: {COURSE_CODE}")
     print(f"Test push sent: {ok}\n")
 
-    sections = fetch_sections()
+    probe()
+
+    try:
+        sections = fetch_sections()
+    except Exception as e:
+        print(f"fetch_sections failed: {e}")
+        return 1
     print(f"Found {len(sections)} non-cancelled sections.\n")
     if not sections:
         print("No sections found. Check TERM_CODE and that the course is offered that term.")
