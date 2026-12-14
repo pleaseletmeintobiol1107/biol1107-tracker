@@ -21,12 +21,15 @@ import urllib.request
 from pathlib import Path
 
 # ----------------------------- settings -----------------------------------
-# Term codes: Fall 2025 = 1258, Spring 2026 = 1262, Fall 2026 = 1268,
-# Spring 2027 = 1272, Fall 2027 = 1278 (set in the workflow file, not here).
-TERM_CODE = os.environ.get("TERM_CODE", "1272")
+# Term codes (UConn class search): Fall 2026 = 1268, Winter 2027 = 1271,
+# Spring 2027 = 1273. Set the term in the workflow file, not here.
+TERM_CODE = os.environ.get("TERM_CODE", "1273")
 SUBJECT = os.environ.get("SUBJECT", "BIOL")
 NUMBER = os.environ.get("COURSE_NUMBER", "1107")
 COURSE_CODE = f"{SUBJECT} {NUMBER}"
+# Optional: only track sections whose campus name contains this text
+# (for example "Storrs"). Leave empty to track every campus.
+CAMPUS_FILTER = os.environ.get("CAMPUS_FILTER", "").strip().lower()
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = "https://ntfy.sh"
@@ -226,13 +229,74 @@ def section_status(section, details):
     return None, None, "unknown"
 
 
-def describe(section):
+def campus_of(details):
+    camp = strip_tags(str(details.get("camp_html", "")))
+    return camp.split(" (")[0].strip()
+
+
+def describe(section, details=None):
     kind = classify(section)
     meets = strip_tags(str(section.get("meets", "")))
     bits = [f"{kind} {section.get('no', '?')} (CRN {section.get('crn', '?')})"]
     if meets:
         bits.append(meets)
+    if details:
+        campus = campus_of(details)
+        if campus:
+            bits.append(campus)
     return ", ".join(bits)
+
+
+def linked_crns(details):
+    return [c.strip() for c in str(details.get("linked_crns", "")).split(",") if c.strip()]
+
+
+def open_pairs(sections):
+    """
+    Complete, enrollable combinations: an open lecture plus an open lab that is
+    linked to THAT lecture. Returns a set of (lecture_crn, lab_crn).
+    """
+    pairs = set()
+    open_labs = [c for c, i in sections.items() if i.get("open") and i.get("kind") == "lab"]
+    for crn, info in sections.items():
+        if not (info.get("open") and info.get("kind") == "lecture"):
+            continue
+        links = info.get("links") or []
+        if links:
+            candidates = [l for l in links if l in open_labs]
+        else:
+            candidates = open_labs  # no link info available: any open lab
+        for lab in candidates:
+            pairs.add((crn, lab))
+    return pairs
+
+
+def read_all(on_section=None):
+    """Fetch every tracked section. Returns (current, unknown_crns)."""
+    sections = fetch_sections()
+    if not sections:
+        raise RuntimeError(f"No {COURSE_CODE} sections found for term {TERM_CODE}")
+    current, unknown = {}, []
+    for sec in sections:
+        details = fetch_details(sec)
+        time.sleep(0.4)
+        if CAMPUS_FILTER and CAMPUS_FILTER not in strip_tags(str(details.get("camp_html", ""))).lower():
+            continue
+        is_open, seats, how = section_status(sec, details)
+        if on_section:
+            on_section(sec, details, is_open, seats, how)
+        crn = str(sec.get("crn"))
+        if is_open is None:
+            unknown.append(crn)
+            continue
+        current[crn] = {
+            "open": is_open,
+            "seats": seats,
+            "kind": classify(sec),
+            "label": describe(sec, details),
+            "links": linked_crns(details),
+        }
+    return current, unknown
 
 
 # ----------------------------- state --------------------------------------
@@ -251,42 +315,15 @@ def save_state(state):
 
 # ----------------------------- modes --------------------------------------
 def probe():
-    """Diagnostics: try several ways of talking to the site and print what comes back."""
-    def show(label, status, ctype, text):
-        snippet = re.sub(r"\s+", " ", text)[:300]
-        print(f"[probe] {label}\n        HTTP {status} | {ctype} | {len(text)} bytes\n        {snippet!r}\n")
-
-    home = "https://classes.uconn.edu/"
+    """Print the terms UConn's class search currently offers."""
     try:
-        status, ctype, text = raw_request(home, headers={"User-Agent": BROWSER_UA, "Accept": "text/html"})
-        show("GET home page", status, ctype, text)
+        status, ctype, text = raw_request(
+            "https://classes.uconn.edu/", headers={"User-Agent": BROWSER_UA, "Accept": "text/html"}
+        )
         terms = re.findall(r'<option[^>]*value="(\d{4})"[^>]*>([^<]*)</option>', text)
         print(f"[probe] terms offered by the class search page: {terms}\n")
-        scripts = re.findall(r'<script[^>]+src="([^"]+)"', text)
-        print(f"[probe] script tags on home page: {scripts}\n")
-        for src in scripts[:8]:
-            url = src if src.startswith("http") else home.rstrip("/") + "/" + src.lstrip("/")
-            if "classes.uconn.edu" not in url and not src.startswith("/"):
-                continue
-            try:
-                st, ct, js = raw_request(url, headers={"User-Agent": BROWSER_UA})
-                hits = sorted(set(re.findall(r"[\"'`](/?api/\?[^\"'`]{0,120})", js)))
-                hits += sorted(set(re.findall(r"route=\w+", js)))
-                print(f"[probe] {url}: HTTP {st}, {len(js)} bytes, api-looking strings: {hits[:15]}")
-            except Exception as e:
-                print(f"[probe] could not read {url}: {e}")
-        print()
     except Exception as e:
-        print(f"[probe] GET home failed: {e}\n")
-
-    body = {"other": {"srcdb": TERM_CODE}, "criteria": [{"field": "keyword", "value": COURSE_CODE}]}
-    variants = [("POST search (as the script sends it)", API + "search", body)]
-    for label, url, b in variants:
-        try:
-            st, ct, text = raw_request(url, b)
-            show(label, st, ct, text)
-        except Exception as e:
-            print(f"[probe] {label} failed: {e}\n")
+        print(f"[probe] could not read the home page: {e}\n")
 
 
 def run_test():
@@ -296,34 +333,37 @@ def run_test():
         priority=3,
         tags="white_check_mark",
     )
-    print(f"\nTerm code: {TERM_CODE}   Course: {COURSE_CODE}")
+    print(f"\nTerm code: {TERM_CODE}   Course: {COURSE_CODE}   Campus filter: {CAMPUS_FILTER or '(none)'}")
     print(f"Test push sent: {ok}\n")
-
     probe()
 
-    try:
-        sections = fetch_sections()
-    except Exception as e:
-        print(f"fetch_sections failed: {e}")
-        return 1
-    print(f"Found {len(sections)} non-cancelled sections.\n")
-    if not sections:
-        print("No sections found. Check TERM_CODE and that the course is offered that term.")
-        return 1
-
-    first_details = None
-    for sec in sections:
-        details = fetch_details(sec)
-        if first_details is None:
-            first_details = details
-        is_open, seats, how = section_status(sec, details)
+    def show(sec, details, is_open, seats, how):
         label = "OPEN" if is_open else ("CLOSED" if is_open is False else "UNKNOWN")
-        print(f"  {describe(sec):60s} {label:8s} seats={seats} via {how}")
-        time.sleep(0.5)
+        n_links = len(linked_crns(details))
+        print(f"  {describe(sec, details):70s} {label:8s} seats={seats} links={n_links}")
 
-    print("\n--- raw details for the first section (for debugging) ---")
-    print(json.dumps(first_details, indent=2)[:4000])
+    try:
+        current, unknown = read_all(on_section=show)
+    except Exception as e:
+        print(f"\nFAILED: {e}")
+        return 1
+
+    n_open = sum(1 for i in current.values() if i["open"])
+    pairs = sorted(open_pairs(current))
+    print(f"\n{len(current)} sections tracked, {n_open} open, {len(unknown)} unreadable {unknown or ''}")
+    print(f"Complete lecture+lab combinations open right now: {len(pairs)}")
+    for lec, lab in pairs[:10]:
+        print(f"   {current[lec]['label']}  +  {current[lab]['label']}")
     return 0
+
+
+def pair_text(current, pairs, limit=3):
+    lines = []
+    for lec, lab in pairs[:limit]:
+        lines.append(f"Lecture: {current[lec]['label']}\nLab: {current[lab]['label']}")
+    if len(pairs) > limit:
+        lines.append(f"...and {len(pairs) - limit} more combination(s)")
+    return "\n\n".join(lines)
 
 
 def run_check():
@@ -333,29 +373,11 @@ def run_check():
     prev = state.get("sections", {})
 
     try:
-        sections = fetch_sections()
-        if not sections:
-            raise RuntimeError(f"No {COURSE_CODE} sections found for term {TERM_CODE}")
-
-        current = {}
-        unknown = []
-        for sec in sections:
-            crn = str(sec.get("crn"))
-            details = fetch_details(sec)
-            is_open, seats, how = section_status(sec, details)
-            if is_open is None:
-                unknown.append(crn)
-                continue
-            current[crn] = {
-                "open": is_open,
-                "seats": seats,
-                "kind": classify(sec),
-                "label": describe(sec),
-            }
-            time.sleep(0.5)
-
+        current, unknown = read_all()
         if unknown:
             raise RuntimeError(f"Could not read seat status for CRNs: {', '.join(unknown)}")
+        if not current:
+            raise RuntimeError("No sections matched (check CAMPUS_FILTER / term)")
     except Exception as e:
         state["fails"] = state.get("fails", 0) + 1
         fails = state["fails"]
@@ -378,53 +400,40 @@ def run_check():
     state["fails"] = 0
 
     newly_open = [
-        (crn, info)
-        for crn, info in current.items()
+        info for crn, info in current.items()
         if info["open"] and not prev.get(crn, {}).get("open", False)
     ]
-    open_kinds = {info["kind"] for info in current.values() if info["open"]}
-    prev_open_kinds = {info["kind"] for info in prev.values() if info.get("open")}
-    both_now = {"lecture", "lab"} <= open_kinds
-    both_before = {"lecture", "lab"} <= prev_open_kinds
+    pairs_now = sorted(open_pairs(current))
+    new_pairs = sorted(set(pairs_now) - open_pairs(prev))
 
     if first_run:
         n_lec = sum(1 for i in current.values() if i["kind"] == "lecture")
         n_lab = sum(1 for i in current.values() if i["kind"] == "lab")
-        o_lec = sum(1 for i in current.values() if i["kind"] == "lecture" and i["open"])
-        o_lab = sum(1 for i in current.values() if i["kind"] == "lab" and i["open"])
         notify(
             "BIOL 1107 tracker is running",
             f"Watching {n_lec} lecture and {n_lab} lab sections. "
-            f"Open right now: {o_lec} lecture, {o_lab} lab. You will be alerted when a seat opens.",
+            f"Open lecture+lab combinations right now: {len(pairs_now)}. "
+            "You will be alerted when a seat opens.",
             priority=2,
             tags="eyes",
         )
 
-    if newly_open:
-        lines = []
-        for crn, info in newly_open:
-            seat_txt = f"{info['seats']} seat(s)" if info["seats"] is not None else "seat open"
-            lines.append(f"{info['label']}: {seat_txt}")
-        body = "\n".join(lines)
-
-        if both_now and not both_before:
-            notify(
-                "BIOL 1107: LECTURE + LAB BOTH OPEN - REGISTER NOW",
-                body + "\nA lecture and a lab are both open. Go register!",
-                priority=5,
-                tags="rotating_light,tada",
-            )
+    if new_pairs:
+        notify(
+            "BIOL 1107: LECTURE + LAB OPEN - REGISTER NOW",
+            pair_text(current, new_pairs) + "\n\nThese two go together, so you can complete enrollment. Go!",
+            priority=5,
+            tags="rotating_light,tada",
+        )
+    elif newly_open:
+        shown = "\n".join(i["label"] for i in newly_open[:6])
+        if len(newly_open) > 6:
+            shown += f"\n...and {len(newly_open) - 6} more"
+        if pairs_now:
+            note = "A working lecture+lab combination may already be open, so check now."
         else:
-            missing = ""
-            if not both_now:
-                need = "lab" if "lecture" in open_kinds else "lecture"
-                missing = f"\nStill need an open {need} before you can complete enrollment."
-            notify(
-                "BIOL 1107: a seat opened",
-                body + missing,
-                priority=4,
-                tags="bell",
-            )
+            note = "No complete lecture+lab combination is open yet."
+        notify("BIOL 1107: a seat opened", f"{shown}\n{note}", priority=4, tags="bell")
     else:
         print("[ok] no newly opened sections.")
 
