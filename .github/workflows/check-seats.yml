@@ -35,11 +35,12 @@ jobs:
       - name: Run seat checker
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          # Default term for the automatic schedule. Fall 2026 = 1268, Spring 2027 = 1272.
+          # Default term for the automatic schedule. Fall 2026 = 1268, Spring 2027 = 1273.
           # (A term code typed into "Run workflow" overrides this for that run.)
-          TERM_CODE: ${{ inputs.term || '1272' }}
+          TERM_CODE: ${{ inputs.term || '1273' }}
           SUBJECT: "BIOL"
           COURSE_NUMBER: "1107"
+          CAMPUS_FILTER: "Storrs"       # e.g. "Storrs" to ignore other campuses; blank = all
         run: |
           if [ "${{ inputs.test }}" = "true" ]; then
             python check_seats.py --test
