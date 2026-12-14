@@ -132,6 +132,11 @@ def fetch_sections():
             "criteria": [{"field": "keyword", "value": COURSE_CODE}],
         },
     )
+    if isinstance(result, dict) and result.get("fatal"):
+        raise RuntimeError(
+            f"UConn's class search has no data for term {TERM_CODE} yet "
+            f"(server said: {str(result['fatal'])[:120]})"
+        )
     rows = result.get("results")
     if not isinstance(rows, list):
         raise RuntimeError(f"Unexpected search response: {str(result)[:300]}")
@@ -255,6 +260,8 @@ def probe():
     try:
         status, ctype, text = raw_request(home, headers={"User-Agent": BROWSER_UA, "Accept": "text/html"})
         show("GET home page", status, ctype, text)
+        terms = re.findall(r'<option[^>]*value="(\d{4})"[^>]*>([^<]*)</option>', text)
+        print(f"[probe] terms offered by the class search page: {terms}\n")
         scripts = re.findall(r'<script[^>]+src="([^"]+)"', text)
         print(f"[probe] script tags on home page: {scripts}\n")
         for src in scripts[:8]:
@@ -273,14 +280,7 @@ def probe():
         print(f"[probe] GET home failed: {e}\n")
 
     body = {"other": {"srcdb": TERM_CODE}, "criteria": [{"field": "keyword", "value": COURSE_CODE}]}
-    variants = [
-        ("POST search (as the script sends it)", API + "search", body),
-        ("POST search with keyword in URL", API + "search&keyword=BIOL%201107&srcdb=" + TERM_CODE, body),
-        ("POST search by subject", API + "search",
-         {"other": {"srcdb": TERM_CODE}, "criteria": [{"field": "subject", "value": SUBJECT}]}),
-        ("POST search, other term (Fall 2026)", API + "search",
-         {"other": {"srcdb": "1268"}, "criteria": [{"field": "keyword", "value": COURSE_CODE}]}),
-    ]
+    variants = [("POST search (as the script sends it)", API + "search", body)]
     for label, url, b in variants:
         try:
             st, ct, text = raw_request(url, b)
