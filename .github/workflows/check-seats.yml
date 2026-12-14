@@ -9,6 +9,10 @@ on:
         description: "Test mode: send a test push and print diagnostics"
         type: boolean
         default: true
+      term:
+        description: "Term code to check (leave blank to use the default below)"
+        type: string
+        default: ""
 
 permissions:
   contents: write   # lets the job save state.json so you don't get repeat alerts
@@ -31,7 +35,9 @@ jobs:
       - name: Run seat checker
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          TERM_CODE: "1272"        # Spring 2027. Fall 2026 = 1268, Fall 2027 = 1278
+          # Default term for the automatic schedule. Fall 2026 = 1268, Spring 2027 = 1272.
+          # (A term code typed into "Run workflow" overrides this for that run.)
+          TERM_CODE: ${{ inputs.term || '1272' }}
           SUBJECT: "BIOL"
           COURSE_NUMBER: "1107"
         run: |
