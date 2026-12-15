@@ -40,7 +40,10 @@ jobs:
           TERM_CODE: ${{ inputs.term || '1273' }}
           SUBJECT: "BIOL"
           COURSE_NUMBER: "1107"
-          CAMPUS_FILTER: "Storrs"       # e.g. "Storrs" to ignore other campuses; blank = all
+          # Lab-watch mode: alert only when one of these labs opens.
+          LECTURE_CRN: "7769"
+          WATCH_CRNS: "7770-7772,7775-7781,7784"
+          CAMPUS_FILTER: ""       # e.g. "Storrs" to ignore other campuses; blank = all
         run: |
           if [ "${{ inputs.test }}" = "true" ]; then
             python check_seats.py --test
