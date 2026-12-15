@@ -31,6 +31,31 @@ COURSE_CODE = f"{SUBJECT} {NUMBER}"
 # (for example "Storrs"). Leave empty to track every campus.
 CAMPUS_FILTER = os.environ.get("CAMPUS_FILTER", "").strip().lower()
 
+
+def parse_crn_list(text):
+    """'7770-7772, 7775, 7784' -> {'7770','7771','7772','7775','7784'}"""
+    out = set()
+    for part in re.split(r"[,\s]+", text.strip()):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            a, b = int(a), int(b)
+            if b < a or b - a > 500:
+                raise ValueError(f"Bad CRN range: {part}")
+            out.update(str(n) for n in range(a, b + 1))
+        else:
+            out.add(str(int(part)))
+    return out
+
+
+# Lab-watch mode: if WATCH_CRNS is set, ONLY those sections are tracked and you
+# get a push whenever one of them opens. LECTURE_CRN is just used to check that
+# the labs you listed are really linked to your lecture.
+WATCH_CRNS = parse_crn_list(os.environ.get("WATCH_CRNS", ""))
+LECTURE_CRN = os.environ.get("LECTURE_CRN", "").strip()
+CONFIG = f"{TERM_CODE}|{LECTURE_CRN}|{','.join(sorted(WATCH_CRNS))}|{CAMPUS_FILTER}"
+
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = "https://ntfy.sh"
 CLICK_URL = "https://www.studentadmin.uconn.edu"
@@ -276,6 +301,14 @@ def read_all(on_section=None):
     sections = fetch_sections()
     if not sections:
         raise RuntimeError(f"No {COURSE_CODE} sections found for term {TERM_CODE}")
+    if WATCH_CRNS:
+        present = {str(x.get("crn")) for x in sections}
+        missing = sorted(WATCH_CRNS - present)
+        if missing:
+            print(f"[warn] watched CRNs not found in the class search (cancelled or wrong term?): {missing}")
+        sections = [x for x in sections if str(x.get("crn")) in WATCH_CRNS]
+        if not sections:
+            raise RuntimeError("None of the watched CRNs were found in the class search")
     current, unknown = {}, []
     for sec in sections:
         details = fetch_details(sec)
@@ -349,12 +382,40 @@ def run_test():
         return 1
 
     n_open = sum(1 for i in current.values() if i["open"])
-    pairs = sorted(open_pairs(current))
     print(f"\n{len(current)} sections tracked, {n_open} open, {len(unknown)} unreadable {unknown or ''}")
-    print(f"Complete lecture+lab combinations open right now: {len(pairs)}")
-    for lec, lab in pairs[:10]:
-        print(f"   {current[lec]['label']}  +  {current[lab]['label']}")
+
+    if WATCH_CRNS:
+        check_lecture_links(current)
+    else:
+        pairs = sorted(open_pairs(current))
+        print(f"Complete lecture+lab combinations open right now: {len(pairs)}")
+        for lec, lab in pairs[:10]:
+            print(f"   {current[lec]['label']}  +  {current[lab]['label']}")
     return 0
+
+
+def check_lecture_links(current):
+    """Test-mode check: are the watched labs really linked to LECTURE_CRN?"""
+    if not LECTURE_CRN:
+        print("(No LECTURE_CRN set, so link check skipped.)")
+        return
+    rows = fetch_sections()
+    lec = next((r for r in rows if str(r.get("crn")) == LECTURE_CRN), None)
+    if lec is None:
+        print(f"WARNING: lecture CRN {LECTURE_CRN} was not found for term {TERM_CODE}.")
+        return
+    details = fetch_details(lec)
+    linked = set(linked_crns(details))
+    print(f"\nYour lecture: {describe(lec, details)}")
+    print(f"Labs linked to it: {len(linked)}")
+    bad = sorted(c for c in WATCH_CRNS if c not in linked)
+    if bad:
+        print(f"WARNING: these watched CRNs are NOT linked to your lecture: {bad}")
+    else:
+        print("All watched labs are linked to your lecture.")
+    unwatched_open = sorted(c for c in linked - WATCH_CRNS)
+    if unwatched_open:
+        print(f"(Linked labs you are not watching: {unwatched_open})")
 
 
 def pair_text(current, pairs, limit=3):
@@ -368,8 +429,12 @@ def pair_text(current, pairs, limit=3):
 
 def run_check():
     state = load_state()
+    if state is not None and state.get("config") != CONFIG:
+        print("[info] settings changed since the last run, starting fresh.")
+        state = None
     first_run = state is None
     state = state or {"sections": {}, "fails": 0}
+    state["config"] = CONFIG
     prev = state.get("sections", {})
 
     try:
@@ -403,6 +468,35 @@ def run_check():
         info for crn, info in current.items()
         if info["open"] and not prev.get(crn, {}).get("open", False)
     ]
+    if WATCH_CRNS:
+        if first_run:
+            n_open_now = sum(1 for i in current.values() if i["open"])
+            notify(
+                "BIOL 1107 lab tracker is running",
+                f"Watching {len(current)} labs for your lecture. Open right now: {n_open_now}. "
+                "You will be alerted when one of them opens.",
+                priority=2,
+                tags="eyes",
+            )
+        if newly_open:
+            lines = []
+            for info in newly_open[:8]:
+                seat_txt = f"{info['seats']} seat(s)" if info["seats"] is not None else "seat open"
+                lines.append(f"{info['label']}: {seat_txt}")
+            if len(newly_open) > 8:
+                lines.append(f"...and {len(newly_open) - 8} more")
+            notify(
+                "BIOL 1107 LAB OPENED - swap now",
+                "\n".join(lines) + "\n\nOpen Student Admin and swap into it before it is gone.",
+                priority=5,
+                tags="rotating_light,bell",
+            )
+        else:
+            print("[ok] no newly opened labs.")
+        state["sections"] = current
+        save_state(state)
+        return 0
+
     pairs_now = sorted(open_pairs(current))
     new_pairs = sorted(set(pairs_now) - open_pairs(prev))
 
